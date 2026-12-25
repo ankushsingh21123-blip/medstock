@@ -1,8 +1,11 @@
 import json
+from unittest.mock import patch
+
+from django.db.models import QuerySet
 
 from django.test import Client, TestCase
 
-from .models import Medicine
+from .models import Dispense, Medicine
 
 
 class MedStockTests(TestCase):
@@ -58,3 +61,48 @@ class MedStockTests(TestCase):
 
     def test_method_not_allowed(self):
         self.assertEqual(self.c.delete("/api/medicines").status_code, 405)
+
+    def test_reject_bad_payloads_without_writing_stock(self):
+        for body in [[], None, {"name": None}, {"name": "A/B"}, {"name": ".", "quantity": 2},
+                     {"name": "A", "expiry": 123}, {"name": "A", "quantity": 2**70},
+                     {"name": "A", "reorder_level": True}, {"name": "A", "batch": []}]:
+            with self.subTest(body=body):
+                self.assertEqual(self.post("/api/medicines", body).status_code, 400)
+        self.assertFalse(Medicine.objects.exists())
+
+    def test_invalid_dispense_does_not_change_stock(self):
+        m = Medicine.objects.create(name="Item", quantity=5)
+        for body in [None, [], {"units": True}, {"units": 1.5}, {"units": 1, "note": {}}]:
+            with self.subTest(body=body):
+                self.assertEqual(self.post("/api/medicines/Item/dispense", body).status_code, 400)
+        m.refresh_from_db()
+        self.assertEqual(m.quantity, 5)
+        self.assertFalse(m.dispenses.exists())
+
+    def test_dispense_rolls_back_when_log_fails(self):
+        m = Medicine.objects.create(name="Item", quantity=5)
+        with patch.object(Dispense.objects, "create", side_effect=RuntimeError("write failed")):
+            with self.assertRaisesRegex(RuntimeError, "write failed"):
+                self.post("/api/medicines/Item/dispense", {"units": 2})
+        m.refresh_from_db()
+        self.assertEqual(m.quantity, 5)
+        self.assertFalse(m.dispenses.exists())
+
+    def test_stale_read_cannot_overdraw(self):
+        m = Medicine.objects.create(name="Item", quantity=5)
+        # Another writer consumed four units after the initial lookup.
+        Medicine.objects.filter(pk=m.pk).update(quantity=1)
+        with patch.object(QuerySet, "first", return_value=m):
+            response = self.post("/api/medicines/Item/dispense", {"units": 2})
+        self.assertEqual(response.status_code, 409)
+        m.refresh_from_db()
+        self.assertEqual(m.quantity, 1)
+        self.assertFalse(m.dispenses.exists())
+
+    def test_latest_ten_dispenses(self):
+        m = Medicine.objects.create(name="Item", quantity=12)
+        for i in range(12):
+            Dispense.objects.create(medicine=m, units=1, note=str(i))
+        rows = self.c.get("/api/medicines/Item/history").json()["dispenses"]
+        self.assertEqual([row["note"] for row in rows], [str(i) for i in range(11, 1, -1)])
+        self.assertEqual(self.c.post("/api/medicines/Item/history").status_code, 405)
